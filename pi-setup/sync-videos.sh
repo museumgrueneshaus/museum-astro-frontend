@@ -4,7 +4,10 @@
 # Delta-Sync logic:
 #   - Sanity CDN filenames include the asset hash (e.g. abc123def-video.mp4)
 #     → a replaced video gets a new hash → new filename → downloaded automatically
-#   - Files that already exist locally are skipped (no re-download)
+#   - Files that already exist locally with the right size are skipped
+#   - Downloads go to <name>.part and are renamed only when complete, so a
+#     power cut mid-download never leaves a truncated video that gets played
+#     (and skipped) forever; truncated files from older versions are replaced
 #   - Files that are no longer in the Sanity playlist are deleted locally
 #   - If Sanity returns an empty list (possible network error), nothing is deleted
 
@@ -46,7 +49,8 @@ log "Syncing videos for kiosk: $KIOSK_ID"
 GROQ='*[_type=="kioskDevice" && kioskId==$kioskId][0]{
   "videos": ausstellung->videos[]{
     "url": videodatei.asset->url,
-    "id":  videodatei.asset->_id
+    "id":  videodatei.asset->_id,
+    "size": videodatei.asset->size
   }
 }'
 
@@ -65,6 +69,11 @@ RESPONSE=$(curl -sf --max-time 30 "$SANITY_URL") || {
 }
 
 VIDEO_URLS=$(echo "$RESPONSE" | jq -r '.result.videos[]?.url // empty' 2>/dev/null || true)
+declare -A SIZES      # filename → expected byte size from Sanity
+while IFS=$'\t' read -r URL SIZE; do
+    [ -z "$URL" ] && continue
+    SIZES["$(basename "$URL" | cut -d'?' -f1)"]="$SIZE"
+done < <(echo "$RESPONSE" | jq -r '.result.videos[]? | select(.url) | "\(.url)\t\(.size // "")"' 2>/dev/null || true)
 
 mkdir -p "$VIDEO_DIR"
 
@@ -97,19 +106,28 @@ while IFS= read -r URL; do
     FILENAME=$(basename "$URL" | cut -d'?' -f1)
     DEST="$VIDEO_DIR/$FILENAME"
 
+    WANT="${SIZES[$FILENAME]:-}"
+
     if [ -f "$DEST" ]; then
-        log "Already exists, skipping: $FILENAME"
-        SKIPPED=$((SKIPPED + 1))
-        continue
+        HAVE=$(stat -c %s "$DEST")
+        if [ -z "$WANT" ] || [ "$HAVE" = "$WANT" ]; then
+            log "Already exists, skipping: $FILENAME"
+            SKIPPED=$((SKIPPED + 1))
+            continue
+        fi
+        log "Incomplete ($HAVE of $WANT bytes), re-downloading: $FILENAME"
+        rm -f "$DEST"
     fi
 
     log "Downloading: $FILENAME"
-    if wget -q --timeout=60 --tries=3 -O "$DEST" "$URL"; then
+    if wget -q --timeout=60 --tries=3 -O "$DEST.part" "$URL" \
+        && { [ -z "$WANT" ] || [ "$(stat -c %s "$DEST.part")" = "$WANT" ]; }; then
+        mv -f "$DEST.part" "$DEST"
         log "Downloaded: $FILENAME"
         SUCCESS=$((SUCCESS + 1))
     else
         error "Failed to download: $FILENAME"
-        rm -f "$DEST"   # remove partial file
+        rm -f "$DEST.part"   # remove partial file
         FAILED=$((FAILED + 1))
     fi
 done <<< "$VIDEO_URLS"

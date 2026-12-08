@@ -58,6 +58,11 @@
       transition: opacity 1s ease-in-out;
     }
 
+    /* Filme bildschirmfüllend (Ränder werden beschnitten), Bilder bleiben ganz sichtbar. */
+    video {
+      object-fit: cover;
+    }
+
     video.active, img.active {
       opacity: 1;
       z-index: 1;
@@ -325,14 +330,19 @@
     let idleTimer = null;
     let kioskIdForIdle = null;
 
+    // Neu laden (holt geänderte Inhalte) erst am Ende eines Films, nie mitten drin.
+    let idleDue = false;
+
+    function idleReload() {
+      window.location.href = kioskIdForIdle
+        ? `/kiosk/?id=${encodeURIComponent(kioskIdForIdle)}`
+        : '/kiosk/';
+    }
+
     function resetIdle() {
       clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        const dest = kioskIdForIdle
-          ? `/kiosk/?id=${encodeURIComponent(kioskIdForIdle)}`
-          : '/kiosk/';
-        window.location.href = dest;
-      }, IDLE_MS);
+      idleDue = false;
+      idleTimer = setTimeout(() => { idleDue = true; }, IDLE_MS);
     }
 
     ['mousemove', 'mousedown', 'keydown', 'touchstart', 'touchmove'].forEach(evt => {
@@ -425,6 +435,11 @@
       }
 
       document.getElementById('total').textContent = videos.length;
+      // Titel und Zähler nur, wenn im Studio eingeschaltet; Statuszeile nur mit ?debug.
+      const zeigeOverlay = config?.konfiguration?.video_settings?.zeige_overlay === true;
+      document.getElementById('overlay').style.display = zeigeOverlay ? '' : 'none';
+      document.getElementById('progress').style.display = zeigeOverlay ? '' : 'none';
+      document.getElementById('status').style.display = new URLSearchParams(location.search).has('debug') ? '' : 'none';
       showPlayer();
       startPlayback(videos, audioVolume, audioMuted, loopPlaylist);
     }
@@ -576,14 +591,25 @@
 
             log(`Playing video ${index + 1}`);
 
-            currentMedia.addEventListener('ended', () => {
+            const mediaThatPlays = currentMedia;
+            const onEnded = () => {
               log('Video ended');
+              if (idleDue) { idleReload(); return; }
+              if (videos.length === 1 && loopPlaylist) {
+                // Einzelfilm: auf demselben Element von vorne, ohne Neuladen.
+                mediaThatPlays.currentTime = 0;
+                mediaThatPlays.play().catch(() => playMedia(0));
+                mediaThatPlays.addEventListener('ended', onEnded, { once: true });
+                return;
+              }
               playMedia(index + 1);
-            }, { once: true });
+            };
+            currentMedia.addEventListener('ended', onEnded, { once: true });
           } else {
             log(`Showing image ${index + 1} for ${videoData.dauer}s`);
             clearTimeout(imageTimer);
             imageTimer = setTimeout(() => {
+              if (idleDue) { idleReload(); return; }
               playMedia(index + 1);
             }, videoData.dauer * 1000);
           }
@@ -607,6 +633,13 @@
       }, 100);
 
       startScreen.addEventListener('click', start);
+
+      // Antippen startet den laufenden Film von vorne.
+      document.addEventListener('pointerdown', () => {
+        if (!started || !currentMedia || currentMedia.tagName !== 'VIDEO') return;
+        currentMedia.currentTime = 0;
+        currentMedia.play().catch(() => {});
+      });
 
       // Simulated click at 1000ms: provides browser audio-context unlock
       // (fires regardless of started — the DOM click event itself unlocks the audio context)
