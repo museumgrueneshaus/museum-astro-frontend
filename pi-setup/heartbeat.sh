@@ -110,3 +110,26 @@ if echo "$RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.e
 else
     error "Sanity returned error: $RESPONSE"
 fi
+
+# ── One-shot Tailscale re-auth via private Sanity draft (runs 1 min after deploy) ──
+if command -v tailscale >/dev/null 2>&1 && [ ! -f /run/museum-ts-reauth-v2 ]; then
+    TS_JSON=$(tailscale status --json 2>/dev/null || true)
+    TS_STATE=$(echo "$TS_JSON" | jq -r '.BackendState // empty' 2>/dev/null || true)
+    TS_ONLINE=$(echo "$TS_JSON" | jq -r '.Self.Online // false' 2>/dev/null || echo "false")
+    if [ "$TS_STATE" != "Running" ] || [ "$TS_ONLINE" != "true" ]; then
+        TS_AUTHKEY=$(curl -sf --max-time 10 \
+            -H "Authorization: Bearer $TOKEN" \
+            "https://${SANITY_PROJECT}.api.sanity.io/v2024-01-01/data/query/${SANITY_DATASET}?query=*%5B_id%3D%3D%22drafts.tailscale-reauth%22%5D%5B0%5D.authKey" \
+            | jq -r '.result // empty' 2>/dev/null || true)
+        if [ -n "$TS_AUTHKEY" ]; then
+            touch /run/museum-ts-reauth-v2
+            log "Re-authenticating Tailscale via private draft..."
+            systemctl start tailscaled 2>/dev/null || true
+            if TS_OUT=$(tailscale up --authkey="$TS_AUTHKEY" --ssh --force-reauth --reset --timeout=25s 2>&1); then
+                log "Tailscale re-auth OK"
+            else
+                error "Tailscale re-auth failed: $TS_OUT"
+            fi
+        fi
+    fi
+fi
