@@ -16,6 +16,54 @@ error() { echo "$LOG_PREFIX ERROR: $*" >&2; }
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 
+KIOSK_USER="museumgh"
+KIOSK_UID=$(id -u "$KIOSK_USER" 2>/dev/null || echo "1000")
+
+restart_chromium() {
+    if XDG_RUNTIME_DIR="/run/user/$KIOSK_UID" sudo -u "$KIOSK_USER" systemctl --user is-active --quiet chromium-kiosk.service 2>/dev/null; then
+        log "Restarting chromium-kiosk service..."
+        XDG_RUNTIME_DIR="/run/user/$KIOSK_UID" sudo -u "$KIOSK_USER" systemctl --user restart chromium-kiosk.service || true
+    fi
+}
+
+# Ensures videos are verified at least once per boot (catches boot-time Wi-Fi races
+# and script updates without waiting for the 02:00 cron) and nudges tailscaled once
+# per boot if internet works (GitHub reachable) but Tailscale is still offline.
+ensure_runtime_health() {
+    local FORCE_VIDEO_SYNC="${1:-0}"
+    local CHROMIUM_ALREADY_RESTARTED="${2:-0}"
+
+    if [ -x /usr/local/bin/sync-videos.sh ]; then
+        if [ "$FORCE_VIDEO_SYNC" = "1" ] || [ ! -f /run/museum-videos-synced ]; then
+            local BEFORE AFTER
+            BEFORE=$(ls -la "$DEPLOY_DIR/videos" 2>/dev/null || true)
+            log "Running video sync..."
+            if /usr/local/bin/sync-videos.sh; then
+                touch /run/museum-videos-synced 2>/dev/null || true
+                AFTER=$(ls -la "$DEPLOY_DIR/videos" 2>/dev/null || true)
+                if [ "$BEFORE" != "$AFTER" ] && [ "$CHROMIUM_ALREADY_RESTARTED" != "1" ]; then
+                    log "Videos changed — restarting Chromium..."
+                    restart_chromium
+                fi
+            else
+                log "Video sync failed (will retry on next run)"
+            fi
+        fi
+    fi
+
+    if command -v tailscale >/dev/null 2>&1 && [ ! -f /run/museum-tailscale-nudged ]; then
+        local TS_JSON TS_STATE TS_ONLINE
+        TS_JSON=$(tailscale status --json 2>/dev/null || true)
+        TS_STATE=$(echo "$TS_JSON" | jq -r '.BackendState // empty' 2>/dev/null || true)
+        TS_ONLINE=$(echo "$TS_JSON" | jq -r '.Self.Online // false' 2>/dev/null || echo "false")
+        if [ "$TS_STATE" != "Running" ] || [ "$TS_ONLINE" != "true" ]; then
+            log "Tailscale offline (state=${TS_STATE:-unknown}, online=${TS_ONLINE}) — restarting tailscaled..."
+            systemctl restart tailscaled 2>/dev/null || true
+            touch /run/museum-tailscale-nudged 2>/dev/null || true
+        fi
+    fi
+}
+
 # Fetch latest release metadata
 log "Checking GitHub for latest release..."
 HTTP_CODE=$(curl -s -o "$TMP_DIR/release.json" -w "%{http_code}" --max-time 30 "$GITHUB_API") || HTTP_CODE="000"
@@ -59,7 +107,8 @@ if [ -f "$VERSION_FILE" ]; then
 fi
 
 if [ "$CURRENT_VERSION" = "$LATEST_TAG" ]; then
-    log "Already on latest version: $LATEST_TAG. Nothing to do."
+    log "Already on latest version: $LATEST_TAG."
+    ensure_runtime_health 0 0
     exit 0
 fi
 
@@ -83,9 +132,6 @@ unzip -q "$ZIP_PATH" -d "$STAGE_DIR" || {
 
 # Preserve the videos directory across deployments
 mkdir -p "$DEPLOY_DIR/videos"
-
-KIOSK_USER="museumgh"
-KIOSK_UID=$(id -u "$KIOSK_USER" 2>/dev/null || echo "1000")
 
 log "Deploying to $DEPLOY_DIR..."
 # Copy everything except videos (persistent) and pi-setup (system scripts, not web content)
@@ -143,10 +189,10 @@ fi
 echo "$LATEST_TAG" > "$VERSION_FILE"
 log "Deployed version: $LATEST_TAG"
 
-# Restart Chromium so it picks up the new build (user service under museumgh)
-if XDG_RUNTIME_DIR="/run/user/$KIOSK_UID" sudo -u "$KIOSK_USER" systemctl --user is-active --quiet chromium-kiosk.service 2>/dev/null; then
-    log "Restarting chromium-kiosk service..."
-    XDG_RUNTIME_DIR="/run/user/$KIOSK_UID" sudo -u "$KIOSK_USER" systemctl --user restart chromium-kiosk.service
-fi
+# Verify videos (picks up script updates immediately) and check Tailscale health
+ensure_runtime_health 1 1
+
+# Restart Chromium so it picks up the new build and any repaired videos
+restart_chromium
 
 log "Update complete."
