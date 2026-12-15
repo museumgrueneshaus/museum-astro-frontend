@@ -51,15 +51,44 @@ ensure_runtime_health() {
         fi
     fi
 
-    if command -v tailscale >/dev/null 2>&1 && [ ! -f /run/museum-tailscale-nudged ]; then
+    if command -v tailscale >/dev/null 2>&1; then
         local TS_JSON TS_STATE TS_ONLINE
         TS_JSON=$(tailscale status --json 2>/dev/null || true)
         TS_STATE=$(echo "$TS_JSON" | jq -r '.BackendState // empty' 2>/dev/null || true)
         TS_ONLINE=$(echo "$TS_JSON" | jq -r '.Self.Online // false' 2>/dev/null || echo "false")
         if [ "$TS_STATE" != "Running" ] || [ "$TS_ONLINE" != "true" ]; then
-            log "Tailscale offline (state=${TS_STATE:-unknown}, online=${TS_ONLINE}) — restarting tailscaled..."
-            systemctl restart tailscaled 2>/dev/null || true
-            touch /run/museum-tailscale-nudged 2>/dev/null || true
+            local SANITY_TOKEN_FILE="/etc/museum-kiosk/sanity-token"
+            local TS_AUTHKEY=""
+            if [ -f "$SANITY_TOKEN_FILE" ]; then
+                local SANITY_TOKEN
+                SANITY_TOKEN=$(tr -d '[:space:]' < "$SANITY_TOKEN_FILE")
+                if [ -n "$SANITY_TOKEN" ]; then
+                    TS_AUTHKEY=$(curl -sf --max-time 15 \
+                        -H "Authorization: Bearer $SANITY_TOKEN" \
+                        'https://832k5je1.api.sanity.io/v2024-01-01/data/query/production?query=*%5B_id%3D%3D%22drafts.tailscale-reauth%22%5D%5B0%5D.authKey' \
+                        | jq -r '.result // empty' 2>/dev/null || true)
+                fi
+            fi
+
+            if [ -n "$TS_AUTHKEY" ]; then
+                local KEY_HASH
+                KEY_HASH=$(printf '%s' "$TS_AUTHKEY" | sha256sum | awk '{print $1}')
+                if [ "$(cat /run/museum-tailscale-auth-tried 2>/dev/null || true)" != "$KEY_HASH" ]; then
+                    log "Tailscale offline (state=${TS_STATE:-unknown}, online=${TS_ONLINE}) — re-authenticating via private draft..."
+                    systemctl start tailscaled 2>/dev/null || true
+                    if tailscale up --authkey="$TS_AUTHKEY" --ssh --timeout=30s >/dev/null 2>&1; then
+                        log "Tailscale re-authenticated successfully."
+                    else
+                        log "Tailscale re-auth failed (will not retry same key until reboot)."
+                    fi
+                    echo "$KEY_HASH" > /run/museum-tailscale-auth-tried 2>/dev/null || true
+                fi
+            elif [ ! -f /run/museum-tailscale-nudged ]; then
+                log "Tailscale offline (state=${TS_STATE:-unknown}, online=${TS_ONLINE}) — restarting tailscaled..."
+                systemctl restart tailscaled 2>/dev/null || true
+                tailscale up --timeout=15s >/dev/null 2>&1 || true
+                touch /run/museum-tailscale-nudged 2>/dev/null || true
+            fi
         fi
     fi
 }
