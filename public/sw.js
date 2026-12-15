@@ -11,7 +11,7 @@
   - Everything else                    : Network-first, fallback to cache
 */
 
-const CACHE_NAME = 'museum-kiosk-v1';
+const CACHE_NAME = 'museum-kiosk-v2';
 
 // Shell resources pre-cached on install
 const SHELL_URLS = [
@@ -75,6 +75,7 @@ function isFresh(response, maxAgeSeconds) {
 
 self.addEventListener('install', (event) => {
   log('Installing…');
+  self.skipWaiting();
 
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
@@ -151,6 +152,12 @@ self.addEventListener('fetch', (event) => {
     return; // Unparseable URL — let browser handle it
   }
 
+  // Never intercept local videos or Range requests — streaming 206 Partial Content
+  // through response.clone()/cache.put() stalls/truncates large MP4 playback.
+  if (request.headers.has('range') || (url.origin === self.location.origin && url.pathname.startsWith('/videos/'))) {
+    return;
+  }
+
   // ------------------------------------------------------------------
   // 1. Sanity CDN files (cdn.sanity.io/files) — videos, Network-only
   // ------------------------------------------------------------------
@@ -221,8 +228,8 @@ async function cacheFirst(request) {
   }
   try {
     const response = await fetch(request);
-    if (response.ok) {
-      cache.put(request, response.clone());
+    if (response.ok && response.status !== 206) {
+      cache.put(request, response.clone()).catch(() => {});
     }
     return response;
   } catch (err) {
@@ -236,8 +243,8 @@ async function networkFirst(request) {
   const cache = await caches.open(CACHE_NAME);
   try {
     const response = await fetch(request);
-    if (response.ok) {
-      cache.put(request, response.clone());
+    if (response.ok && response.status !== 206) {
+      cache.put(request, response.clone()).catch(() => {});
     }
     return response;
   } catch (err) {
