@@ -76,10 +76,11 @@ ensure_runtime_health() {
                 if [ "$(cat /run/museum-tailscale-auth-tried 2>/dev/null || true)" != "$KEY_HASH" ]; then
                     log "Tailscale offline (state=${TS_STATE:-unknown}, online=${TS_ONLINE}) — re-authenticating via private draft..."
                     systemctl start tailscaled 2>/dev/null || true
-                    if tailscale up --authkey="$TS_AUTHKEY" --ssh --timeout=30s >/dev/null 2>&1; then
+                    local TS_ERR
+                    if TS_ERR=$(tailscale up --authkey="$TS_AUTHKEY" --ssh --force-reauth --reset --timeout=30s 2>&1); then
                         log "Tailscale re-authenticated successfully."
                     else
-                        log "Tailscale re-auth failed (will not retry same key until reboot)."
+                        log "Tailscale re-auth failed: $TS_ERR"
                     fi
                     echo "$KEY_HASH" > /run/museum-tailscale-auth-tried 2>/dev/null || true
                 fi
